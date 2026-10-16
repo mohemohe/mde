@@ -1,0 +1,13 @@
+Generated with the built-in image_gen tool.
+The generated master is MDE/AppIcon.icon/Assets/Markdown.png.
+The native .icon container supplies the macOS shape and appearance variants.
+
+Use case: logo-brand
+Asset type: production macOS application icon for MDE, a simple Markdown text editor; a square 1024 x 1024 master image.
+Primary request: a beautifully simple Markdown editor icon on a pure white background.
+Scene/backdrop: solid pure white (#FFFFFF), filling the entire square edge to edge.
+Subject: one bold dark charcoal Markdown symbol: a clean geometric capital M next to a downward arrow, treated as a unified compact typographic mark. A minimal, timeless utility app identity.
+Style/medium: crisp flat vector-like graphic with perfectly clean edges, monochrome, no texture.
+Composition/framing: centered mark, generous balanced white space, the mark occupies about 60% of the canvas width, legible at 16px and 32px. Front-facing and strictly 2D.
+Color palette: pure white background, near-black charcoal mark.
+Constraints: exactly one icon, no presentation layout, no mockup. Keep the white background square with no rounded corners baked into the artwork; macOS packaging will handle icon shape. No border, no outlined box, no sheet of paper, no pencil, no shadows, no gradients, no glossy effects, no app name, no extra text, no watermark.

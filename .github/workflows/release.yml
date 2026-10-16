@@ -1,0 +1,230 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Configure build environment
+        env:
+          XCODE_VERSION: ${{ vars.XCODE_VERSION || '26.6' }}
+        run: |
+          echo "KEYCHAIN_PATH=$RUNNER_TEMP/mde-signing.keychain-db" >> "$GITHUB_ENV"
+          echo "APP_PATH=$RUNNER_TEMP/DerivedData/Build/Products/Release/MDE.app" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          if [[ ! -d "$DEVELOPER_DIR" ]]; then
+            echo "::error::Xcode ${XCODE_VERSION} is not installed on this runner."
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+
+      - name: Import Developer ID certificate
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+        run: |
+          for name in BUILD_CERTIFICATE_BASE64 P12_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Required signing setting is missing: $name"
+              exit 1
+            fi
+          done
+
+          umask 077
+          certificate_path="$RUNNER_TEMP/mde-certificate.p12"
+          printf '%s' "$BUILD_CERTIFICATE_BASE64" | base64 --decode > "$certificate_path"
+          keychain_password="$(openssl rand -hex 32)"
+          echo "::add-mask::$keychain_password"
+          security create-keychain -p "$keychain_password" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$keychain_password" "$KEYCHAIN_PATH"
+          security import "$certificate_path" -P "$P12_PASSWORD" \
+            -k "$KEYCHAIN_PATH" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$keychain_password" "$KEYCHAIN_PATH" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          rm -f "$certificate_path"
+
+          identity="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
+            | awk '/"Developer ID Application:/ { print $2 }')"
+          if [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+            echo "::error::The P12 must contain exactly one valid Developer ID Application identity with its private key."
+            exit 1
+          fi
+          echo "SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Build signed universal Release
+        run: |
+          xcodebuild \
+            -project MDE.xcodeproj \
+            -scheme MDE \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
+            -disableAutomaticPackageResolution \
+            -onlyUsePackageVersionsFromResolvedFile \
+            'ARCHS=arm64 x86_64' \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="$SIGNING_IDENTITY" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            ENABLE_HARDENED_RUNTIME=YES \
+            CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
+            OTHER_CODE_SIGN_FLAGS=--timestamp \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            build
+
+      - name: Verify distribution signature
+        run: |
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          lipo -verify_arch arm64 x86_64 "$APP_PATH/Contents/MacOS/MDE"
+          for arch in arm64 x86_64; do
+            signature="$RUNNER_TEMP/signature-$arch.txt"
+            codesign --display --arch "$arch" --verbose=4 "$APP_PATH" 2> "$signature"
+            grep -Fx "TeamIdentifier=$APPLE_TEAM_ID" "$signature"
+            grep -F 'Authority=Developer ID Application:' "$signature"
+            grep -E 'flags=.*\(.*runtime.*\)' "$signature"
+            grep -E '^Timestamp=.+' "$signature"
+            codesign --display --arch "$arch" --entitlements :- "$APP_PATH" \
+              > "$RUNNER_TEMP/entitlements-$arch.plist" 2> /dev/null
+            python3 - "$RUNNER_TEMP/entitlements-$arch.plist" <<'PY'
+          import pathlib
+          import plistlib
+          import sys
+
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          entitlements = plistlib.loads(data) if data else {}
+          if entitlements.get("com.apple.security.get-task-allow"):
+              sys.exit("::error::Distribution binaries must not enable get-task-allow.")
+          PY
+          done
+
+      - name: Create and sign distribution DMG
+        id: package
+        run: |
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist")"
+          tag="v${version}-build.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          asset="MDE-${tag}-universal.dmg"
+          dmg_root="$RUNNER_TEMP/dmg-root"
+          mkdir -p dist "$dmg_root"
+          ditto "$APP_PATH" "$dmg_root/MDE.app"
+          ln -s /Applications "$dmg_root/Applications"
+          hdiutil create -volname MDE -srcfolder "$dmg_root" \
+            -fs HFS+ -format UDZO "dist/$asset"
+          codesign --force --sign "$SIGNING_IDENTITY" --keychain "$KEYCHAIN_PATH" \
+            --timestamp "dist/$asset"
+          codesign --verify --strict --verbose=2 "dist/$asset"
+          hdiutil verify "dist/$asset"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+
+      - name: Submit DMG to Apple notarization
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID || vars.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          RELEASE_ASSET: ${{ steps.package.outputs.asset }}
+        run: |
+          for name in APPLE_ID APPLE_APP_SPECIFIC_PASSWORD; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Required notarization setting is missing: $name"
+              exit 1
+            fi
+          done
+
+          xcrun notarytool store-credentials mde-release \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --keychain "$KEYCHAIN_PATH" > /dev/null
+
+          mkdir -p "$RUNNER_TEMP/notarization"
+          submit_status=0
+          xcrun notarytool submit "dist/$RELEASE_ASSET" \
+            --keychain-profile mde-release --keychain "$KEYCHAIN_PATH" \
+            --wait --timeout 45m --output-format json \
+            > "$RUNNER_TEMP/notarization/submission.json" || submit_status=$?
+
+          cat "$RUNNER_TEMP/notarization/submission.json"
+          submission_id="$(jq -r '.id // empty' "$RUNNER_TEMP/notarization/submission.json")"
+          if [[ -n "$submission_id" ]]; then
+            xcrun notarytool log "$submission_id" \
+              --keychain-profile mde-release --keychain "$KEYCHAIN_PATH" \
+              "$RUNNER_TEMP/notarization/log.json" \
+              || echo '::warning::Could not retrieve the notarization log; see submission.json for the request ID.'
+          fi
+          if [[ "$submit_status" -ne 0 ]] || ! jq -e '.status == "Accepted"' \
+            "$RUNNER_TEMP/notarization/submission.json" > /dev/null; then
+            echo '::error::Apple notarization did not succeed. See the notarization artifact for details.'
+            exit 1
+          fi
+
+      - name: Staple ticket and verify distribution DMG
+        env:
+          RELEASE_ASSET: ${{ steps.package.outputs.asset }}
+        run: |
+          xcrun stapler staple "dist/$RELEASE_ASSET"
+          xcrun stapler validate "dist/$RELEASE_ASSET"
+          codesign --verify --strict --verbose=2 "dist/$RELEASE_ASSET"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "dist/$RELEASE_ASSET"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          spctl --assess --type execute --verbose=2 "$APP_PATH"
+          (cd dist && shasum -a 256 "$RELEASE_ASSET" > "$RELEASE_ASSET.sha256")
+
+      - name: Upload notarization diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: notarization-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/notarization/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Remove signing credentials
+        if: always()
+        run: |
+          if [[ -f "$KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH"
+          fi
+          rm -f "$RUNNER_TEMP/mde-certificate.p12"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.package.outputs.tag }}
+          RELEASE_ASSET: ${{ steps.package.outputs.asset }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            "dist/$RELEASE_ASSET" "dist/$RELEASE_ASSET.sha256" \
+            --target "$GITHUB_SHA" \
+            --title "MDE $RELEASE_TAG" \
+            --generate-notes \
+            --latest
