@@ -105,8 +105,8 @@ jobs:
       - name: Verify distribution signature
         run: |
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-          lipo -verify_arch arm64 x86_64 "$APP_PATH/Contents/MacOS/MDE"
           for arch in arm64 x86_64; do
+            lipo "$APP_PATH/Contents/MacOS/MDE" -verify_arch "$arch"
             signature="$RUNNER_TEMP/signature-$arch.txt"
             codesign --display --arch "$arch" --verbose=4 "$APP_PATH" 2> "$signature"
             grep -Fx "TeamIdentifier=$APPLE_TEAM_ID" "$signature"
